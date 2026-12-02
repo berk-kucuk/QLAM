@@ -1,6 +1,8 @@
 """Overview: one clear answer to "am I OK?", then the parts that make it up."""
 from __future__ import annotations
 
+import html
+
 import time
 
 import qtawesome as qta
@@ -262,7 +264,7 @@ class OverviewPage(QWidget):
         if needs_key:
             self.sigs.detail.setToolTip("The abuse.ch lists need a free Auth-Key. Set it in Settings.")
         elif feeds.get("errors"):
-            self.sigs.detail.setToolTip("\n".join(feeds["errors"]))
+            self.sigs.detail.setToolTip(html.escape("\n".join(feeds["errors"]), quote=False))
         else:
             self.sigs.detail.setToolTip("")
 

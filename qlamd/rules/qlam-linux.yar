@@ -22,6 +22,17 @@ private rule is_elf
         uint32(0) == 0x464c457f
 }
 
+// A linked program or library (ET_EXEC / ET_DYN). Pattern rules for
+// programs use this, not is_elf: compiler output (.o, ET_REL) is not
+// runnable, but a developer's object files contain every string their
+// source does — Qlam's own build tree was flagged as an XMRig miner.
+// Kernel modules are ET_REL too; the LKM rules below ask for them.
+private rule is_linked_elf
+{
+    condition:
+        is_elf and (elf.type == elf.ET_EXEC or elf.type == elf.ET_DYN)
+}
+
 // Script rules require an interpreter line. Without it they match source
 // code, notes and rule files (this one included) that merely contain the
 // commands they look for.
@@ -58,7 +69,7 @@ rule Qlam_Linux_Miner_XMRig
         $s2 = "stratum+ssl://" ascii
         $s3 = "cryptonight" ascii nocase
     condition:
-        is_elf and filesize < 20MB and 2 of ($a*) and 1 of ($s*)
+        is_linked_elf and filesize < 20MB and 2 of ($a*) and 1 of ($s*)
 }
 
 rule Qlam_Linux_Miner_Dropper_Script
@@ -93,7 +104,7 @@ rule Qlam_Linux_Mirai
         $s4 = "/bin/busybox ECCHI" ascii
         $s5 = "/proc/net/tcp" ascii
     condition:
-        is_elf and filesize < 5MB and (1 of ($m*) or ($s1 and $s2 and $s3 and ($s4 or $s5)))
+        is_linked_elf and filesize < 5MB and (1 of ($m*) or ($s1 and $s2 and $s3 and ($s4 or $s5)))
 }
 
 rule Qlam_Linux_Gafgyt
@@ -111,7 +122,7 @@ rule Qlam_Linux_Gafgyt
         $c6 = "UDPRAW" ascii
         $c7 = "STD" ascii fullword
     condition:
-        is_elf and filesize < 5MB and 4 of them
+        is_linked_elf and filesize < 5MB and 4 of them
 }
 
 rule Qlam_Linux_Preload_Rootkit
@@ -129,7 +140,7 @@ rule Qlam_Linux_Preload_Rootkit
         $hide2 = /\/proc\/(self|%d)\/(stat|cmdline)/ ascii
         $hide3 = "hide" ascii nocase
     condition:
-        is_elf and filesize < 2MB and elf.type == elf.ET_DYN
+        is_linked_elf and filesize < 2MB and elf.type == elf.ET_DYN
         and $dl and 1 of ($h*)
         and ($hide1 or ($preload and $hide2 and $hide3))
 }
@@ -200,7 +211,7 @@ rule Qlam_Linux_Ransom_Note_Encryptor
         $w3 = "filepath.Walk" ascii
         $w4 = "WalkDir" ascii
     condition:
-        is_elf and filesize < 30MB and $n1 and ($n2 or $n3) and 1 of ($c*) and 1 of ($w*)
+        is_linked_elf and filesize < 30MB and $n1 and ($n2 or $n3) and 1 of ($c*) and 1 of ($w*)
 }
 
 // ── IoT and server botnets ──────────────────────────────────────────────
@@ -220,7 +231,7 @@ rule Qlam_Linux_Tsunami_Kaiten
         $c4 = "UNKNOWN" ascii fullword
         $c5 = "SPOOFS" ascii fullword
     condition:
-        is_elf and filesize < 5MB and ($k1 or ($n1 and $c1 and 2 of ($c2, $c3, $c4, $c5)))
+        is_linked_elf and filesize < 5MB and ($k1 or ($n1 and $c1 and 2 of ($c2, $c3, $c4, $c5)))
 }
 
 rule Qlam_Linux_XorDDoS
@@ -236,7 +247,7 @@ rule Qlam_Linux_XorDDoS
         $p3 = "/etc/cron.hourly/gcc.sh" ascii
         $p4 = "/etc/cron.hourly/cron.sh" ascii
     condition:
-        is_elf and filesize < 5MB and ($key or 2 of ($p*))
+        is_linked_elf and filesize < 5MB and ($key or 2 of ($p*))
 }
 
 rule Qlam_Linux_Mozi
@@ -256,7 +267,7 @@ rule Qlam_Linux_Mozi
     condition:
         // DHT bootstrap hosts alone are any torrent client; the bracketed
         // configuration keys are Mozi's.
-        is_elf and filesize < 2MB and 3 of ($cfg*) and 1 of ($dht*)
+        is_linked_elf and filesize < 2MB and 3 of ($cfg*) and 1 of ($dht*)
 }
 
 rule Qlam_Linux_BPFDoor
@@ -276,7 +287,7 @@ rule Qlam_Linux_BPFDoor
     condition:
         // The masquerade names are only suspicious together: one binary
         // posing as several system daemons.
-        is_elf and filesize < 5MB and (1 of ($f*) or ($m1 and 1 of ($m2, $m3, $m4)) or 3 of ($m*))
+        is_linked_elf and filesize < 5MB and (1 of ($f*) or ($m1 and 1 of ($m2, $m3, $m4)) or 3 of ($m*))
 }
 
 rule Qlam_Linux_Bot_Loader_Script
@@ -464,7 +475,7 @@ rule Qlam_Linux_HackTool_Sliver
         $s2 = "sliverpb.Envelope" ascii
         $s3 = "bishopfox/sliver" ascii
     condition:
-        is_elf and filesize < 64MB and 2 of them
+        is_linked_elf and filesize < 64MB and 2 of them
 }
 
 rule Qlam_Linux_HackTool_Mimipenguin
@@ -480,5 +491,5 @@ rule Qlam_Linux_HackTool_Mimipenguin
         $t3 = "vsftpd" ascii
         $t4 = "sshd:" ascii
     condition:
-        (is_script or is_elf) and filesize < 5MB and $m and 2 of ($t*)
+        (is_script or is_linked_elf) and filesize < 5MB and $m and 2 of ($t*)
 }

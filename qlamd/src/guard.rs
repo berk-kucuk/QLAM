@@ -66,9 +66,11 @@ pub struct Guard {
     pub notices: Sender<Notice>,
     pub auto_quarantine: AtomicBool,
     brake: Mutex<Brake>,
-    /// Hashes already reported by on-access scanning, so a file that is run
+    /// Files already reported by on-access scanning, so a file that is run
     /// or rewritten repeatedly produces one alert, not one per access.
-    reported: Mutex<HashMap<String, u64>>,
+    reported: Mutex<Reported>,
+    /// Caps how fast findings reach the database and the desktop.
+    flood: Mutex<Flood>,
 }
 
 impl Guard {
@@ -79,7 +81,8 @@ impl Guard {
             notices,
             auto_quarantine: AtomicBool::new(auto_quarantine),
             brake: Mutex::new(Brake::default()),
-            reported: Mutex::new(HashMap::new()),
+            reported: Mutex::new(Reported::default()),
+            flood: Mutex::new(Flood::default()),
         }
     }
 
@@ -149,7 +152,7 @@ impl Guard {
         if verdict.severity == Severity::Clean {
             return None;
         }
-        if !matches!(trigger, Trigger::Scan) && !self.first_report(&verdict.sha256) {
+        if !matches!(trigger, Trigger::Scan) && !self.first_report(fd, &verdict.sha256) {
             return None;
         }
 
@@ -162,6 +165,10 @@ impl Guard {
             ts: now(),
             path: path.to_string_lossy().into_owned(),
             uid: fsutil::fstat(fd).map(|s| s.st_uid).unwrap_or(0),
+            // Who the file is, not just where it was: see Daemon::sweep_gone.
+            dev: fsutil::fstat(fd).map(|s| s.st_dev).unwrap_or(0),
+            ino: fsutil::fstat(fd).map(|s| s.st_ino).unwrap_or(0),
+            fh: crate::fhandle::handle_of(fd).map(|h| h.encode()).unwrap_or_default(),
             severity: if verdict.is_malicious() { "malicious" } else { "suspicious" }.into(),
             confirmed: verdict.is_confirmed(),
             detection: verdict.name.clone(),
@@ -218,8 +225,16 @@ impl Guard {
         ev.action = action.join(", ");
 
         log::warn!("{}: {} [{}] -> {}", ev.path, ev.detection, ev.engine, ev.action);
+        // A detection about a file is always recorded (each is one file,
+        // and the user must be able to act on it), but past the flood limit
+        // it no longer pops up a notification.
+        let loud = self.flood.lock().unwrap_or_else(|p| p.into_inner()).admit(ev.uid, Instant::now());
         ev.id = self.store.add_event(&ev);
-        self.notify(Notice::Threat(ev.clone()));
+        if loud {
+            self.notify(Notice::Threat(ev.clone()));
+        } else {
+            self.notify(Notice::StatusChanged);
+        }
         Some(ev)
     }
 
@@ -247,6 +262,24 @@ impl Guard {
         if self.store.is_allowlisted_for(Some(o.uid), &finding_key(&path_s, o.name)) {
             return None;
         }
+        // Observations cost the observed nothing to produce: a loop starting
+        // a program from a hidden temp folder made one event (and one
+        // desktop notification) per process (audit QL-F8). The same thing
+        // about the same program is reported once an hour, and past the
+        // flood limit observations are dropped (and logged) instead of
+        // filling the database.
+        {
+            let mut flood = self.flood.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            if !flood.fresh(o.uid, o.name, &path_s, now) {
+                return None;
+            }
+            // Signs of a rootkit are never dropped: flooding first must not
+            // hide one.
+            if !flood.admit(o.uid, now) && o.kind != "rootkit" {
+                return None;
+            }
+        }
         let mut ev = Event {
             ts: now(),
             kind: o.kind.into(),
@@ -270,7 +303,13 @@ impl Guard {
     /// Quarantine the file an event is about, at the user's request. The file
     /// must still have the content that was detected: whatever sits at that
     /// path now may be something else entirely.
-    pub fn quarantine_event(&self, ev: &Event) -> io::Result<()> {
+    ///
+    /// `owner`: the file must belong to this uid (None: anyone's, for root
+    /// or an admin-authorised call). Checked on the opened file itself: an
+    /// event's uid is who *ran* a file for exec events, so going by the
+    /// event let any user who ran someone else's flagged file remove it
+    /// without that user or an admin agreeing (audit QL-F5).
+    pub fn quarantine_event(&self, ev: &Event, owner: Option<u32>) -> io::Result<()> {
         if ev.sha256.is_empty() {
             return Err(io::Error::other("this finding is not about a file's content"));
         }
@@ -278,6 +317,11 @@ impl Guard {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(&ev.path)?;
+        if let Some(owner) = owner {
+            if fsutil::fstat(file.as_fd())?.st_uid != owner {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, NOT_OWNER));
+            }
+        }
         // Content is checked against ev.sha256 by quarantine() itself, on the
         // very bytes it stores.
         let verdict = Verdict {
@@ -309,16 +353,114 @@ impl Guard {
                                  &format!("trusted by uid {caller}: {} ({})", ev.path, ev.detection));
         self.store.resolve_scoped(ev, "trusted", (caller != 0).then_some(caller));
         self.notify(Notice::StatusChanged);
-        self.reported.lock().unwrap_or_else(|p| p.into_inner()).remove(&ev.sha256);
+        self.reported.lock().unwrap_or_else(|p| p.into_inner()).forget(&ev.sha256);
     }
 
-    fn first_report(&self, sha256: &str) -> bool {
+    fn first_report(&self, fd: BorrowedFd<'_>, sha256: &str) -> bool {
         let generation = self.engine.signatures().generation;
-        let mut r = self.reported.lock().unwrap_or_else(|p| p.into_inner());
-        if r.len() > 10_000 {
-            r.clear();
+        let (dev, ino) = fsutil::fstat(fd).map(|st| (st.st_dev, st.st_ino)).unwrap_or((0, 0));
+        self.reported.lock().unwrap_or_else(|p| p.into_inner()).first(sha256, dev, ino, generation)
+    }
+}
+
+/// Which files on-access scanning has already reported, per signature
+/// generation.
+///
+/// Keyed by the content AND the file (device, inode). Keyed by the hash
+/// alone, one alert silenced every later copy of the same malware until the
+/// next signature update: downloading it again after quarantining it,
+/// another user downloading it, or a second copy elsewhere raised nothing
+/// at all, and auto-quarantine never ran for them (audit QL-F2). The same
+/// file run or rewritten over and over is still reported once.
+#[derive(Default)]
+struct Reported {
+    seen: HashMap<(String, u64, u64), u64>,
+}
+
+impl Reported {
+    const MAX: usize = 10_000;
+
+    /// True the first time this file with this content is seen under
+    /// `generation`.
+    fn first(&mut self, sha256: &str, dev: u64, ino: u64, generation: u64) -> bool {
+        if self.seen.len() > Self::MAX {
+            self.seen.clear();
         }
-        r.insert(sha256.to_string(), generation) != Some(generation)
+        self.seen.insert((sha256.to_string(), dev, ino), generation) != Some(generation)
+    }
+
+    /// The user trusted this content: report it afresh if it is ever
+    /// flagged again (the allowlist decides whether it is).
+    fn forget(&mut self, sha256: &str) {
+        self.seen.retain(|(s, _, _), _| s != sha256);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reported;
+    use super::*;
+
+    #[test]
+    fn only_the_owner_may_quarantine_without_an_admin() {
+        let dir = std::env::temp_dir().join(format!("qlam-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("theirs");
+        std::fs::write(&p, b"flagged").unwrap();
+        let store = Arc::new(Store::in_memory());
+        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let engine = Engine::new("/nonexistent/clamd.ctl", store.clone());
+        let guard = Guard::new(engine, store, tx, false);
+        let me = unsafe { libc::geteuid() };
+        // An exec event is recorded for whoever ran the file: another uid.
+        let ev = Event { path: p.to_string_lossy().into_owned(), uid: me + 1, sha256: "ab".into(),
+                         ..Default::default() };
+        let e = guard.quarantine_event(&ev, Some(me + 1)).unwrap_err();
+        assert_eq!((e.kind(), e.to_string()), (io::ErrorKind::PermissionDenied, NOT_OWNER.to_string()));
+        assert_eq!(std::fs::read(&p).unwrap(), b"flagged", "left as it was");
+        // The owner passes the check (and then fails on the hash, harmlessly).
+        let e = guard.quarantine_event(&ev, Some(me)).unwrap_err();
+        assert_ne!(e.to_string(), NOT_OWNER);
+        assert!(p.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn floods_are_capped_per_user() {
+        let mut f = Flood::default();
+        let t0 = Instant::now();
+        for _ in 0..FLOOD_LIMIT {
+            assert!(f.admit(1000, t0));
+        }
+        assert!(!f.admit(1000, t0), "over the limit");
+        assert!(f.admit(1001, t0), "other users are not affected");
+        assert!(f.admit(1000, t0 + FLOOD_WINDOW + Duration::from_secs(1)), "the window moves on");
+    }
+
+    #[test]
+    fn the_same_observation_repeats_at_most_hourly() {
+        let mut f = Flood::default();
+        let t0 = Instant::now();
+        assert!(f.fresh(1000, "Qlam.Behavior.HiddenTemp", "/tmp/.x/a", t0));
+        assert!(!f.fresh(1000, "Qlam.Behavior.HiddenTemp", "/tmp/.x/a", t0 + Duration::from_secs(5)), "next pid");
+        assert!(f.fresh(1000, "Qlam.Behavior.HiddenTemp", "/tmp/.x/b", t0), "another program");
+        assert!(f.fresh(1001, "Qlam.Behavior.HiddenTemp", "/tmp/.x/a", t0), "another user");
+        assert!(f.fresh(1000, "Qlam.Behavior.HiddenTemp", "/tmp/.x/a", t0 + REPEAT_EVERY), "an hour later");
+    }
+
+    #[test]
+    fn each_copy_is_reported_once_per_generation() {
+        let mut r = Reported::default();
+        assert!(r.first("aa", 1, 10, 1));
+        assert!(!r.first("aa", 1, 10, 1), "same file again: no second alert");
+        assert!(r.first("aa", 1, 11, 1), "another copy (a new download) is reported");
+        assert!(r.first("aa", 2, 10, 1), "same inode number on another disk is another file");
+        assert!(r.first("aa", 1, 10, 2), "reported again after a signature update");
+        assert!(r.first("bb", 1, 10, 2), "the same file with new content");
+        r.forget("aa");
+        assert!(r.first("aa", 1, 10, 2));
+        assert!(!r.first("bb", 1, 10, 2), "forgetting one hash keeps the others");
     }
 }
 
@@ -336,6 +478,61 @@ pub struct Observation<'a> {
     /// "malicious" or "suspicious".
     pub severity: &'a str,
 }
+
+/// Findings for one uid within [`FLOOD_WINDOW`] beyond which they stop
+/// notifying (file detections) or are dropped (observations).
+const FLOOD_LIMIT: usize = 50;
+const FLOOD_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// The same observation about the same program is repeated at most this often.
+const REPEAT_EVERY: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Default)]
+struct Flood {
+    per_uid: HashMap<u32, VecDeque<Instant>>,
+    warned: HashMap<u32, Instant>,
+    seen: HashMap<(u32, String, String), Instant>,
+}
+
+impl Flood {
+    /// Count a finding for `uid`; false once the uid is over the limit.
+    fn admit(&mut self, uid: u32, now: Instant) -> bool {
+        let q = self.per_uid.entry(uid).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) > FLOOD_WINDOW) {
+            q.pop_front();
+        }
+        if q.len() >= FLOOD_LIMIT {
+            let warn = self.warned.get(&uid).is_none_or(|t| now.duration_since(*t) > FLOOD_WINDOW);
+            if warn {
+                self.warned.insert(uid, now);
+                log::warn!("uid {uid}: more than {FLOOD_LIMIT} findings in {} minutes; \
+                            notifications paused and further observations dropped for now",
+                           FLOOD_WINDOW.as_secs() / 60);
+            }
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    /// False if this observation about this program was reported within
+    /// [`REPEAT_EVERY`].
+    fn fresh(&mut self, uid: u32, name: &str, path: &str, now: Instant) -> bool {
+        if self.seen.len() > 10_000 {
+            self.seen.retain(|_, t| now.duration_since(*t) < REPEAT_EVERY);
+        }
+        let key = (uid, name.to_string(), path.to_string());
+        match self.seen.get(&key) {
+            Some(t) if now.duration_since(*t) < REPEAT_EVERY => false,
+            _ => {
+                self.seen.insert(key, now);
+                true
+            }
+        }
+    }
+}
+
+/// Error text of [`Guard::quarantine_event`] for another user's file.
+pub const NOT_OWNER: &str = "this file belongs to another user";
 
 /// Allowlist key for a content-less finding.
 fn finding_key(path: &str, name: &str) -> String {

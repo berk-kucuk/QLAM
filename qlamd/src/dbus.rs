@@ -160,10 +160,24 @@ impl Service {
             "custom" => {
                 let mut out = Vec::new();
                 let mut needs_admin = false;
-                for p in &paths {
-                    // Resolve symlinks as root *before* judging the path, so a
-                    // link into someone else's home is judged by its target.
-                    let real = std::fs::canonicalize(p).map_err(|e| err(format!("{p}: {e}")))?;
+                // Resolve each path with the CALLER's permissions first. Done
+                // as root, the error told any user whether a file exists in
+                // /root or another home ("No such file" vs. a polkit denial)
+                // (audit QL-F10). Only what the caller cannot reach at all
+                // is resolved as root, and only after an admin agreed.
+                let (as_caller, gid) = (paths.clone(), user.gid);
+                let resolved = blocking::unblock(move || crate::fsutil::canonicalize_as(uid, gid, &as_caller))
+                    .await
+                    .map_err(err)?;
+                for (p, r) in paths.iter().zip(resolved) {
+                    let real = match r {
+                        Ok(real) => real,
+                        Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+                            authorize(conn, &hdr, "org.maze.qlam.scan-any").await?;
+                            std::fs::canonicalize(p).map_err(|e| err(format!("{p}: {e}")))?
+                        }
+                        Err(e) => return Err(err(format!("{p}: {e}"))),
+                    };
                     if !scope.contains(&real) {
                         return Err(err(format!("{} is outside the protected locations", real.display())));
                     }
@@ -202,7 +216,7 @@ impl Service {
         if needs_admin && kind != "custom" {
             authorize(conn, &hdr, "org.maze.qlam.scan-any").await?;
         }
-        Ok(self.d.scanner.start(user, &kind, resolved, scope, persistence))
+        self.d.scanner.start(user, &kind, resolved, scope, persistence).map_err(err)
     }
 
     async fn cancel_scan(&self, id: String, #[zbus(header)] hdr: Header<'_>, #[zbus(connection)] conn: &Connection) -> fdo::Result<bool> {
@@ -216,7 +230,15 @@ impl Service {
     async fn quarantine_event(&self, event_id: &str, #[zbus(header)] hdr: Header<'_>, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
         let uid = authorize(conn, &hdr, "org.maze.qlam.quarantine").await?;
         let ev = self.event_for(uid, event_id)?;
-        self.d.guard.quarantine_event(&ev).map_err(err)
+        // Your own files only, unless an admin agrees: the event's uid can
+        // be whoever ran the file, not whoever owns it.
+        match self.d.guard.quarantine_event(&ev, user_filter(uid)) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string() == crate::guard::NOT_OWNER => {
+                authorize(conn, &hdr, "org.maze.qlam.quarantine-any").await?;
+                self.d.guard.quarantine_event(&ev, None).map_err(err)
+            }
+            r => r.map_err(err),
+        }
     }
 
     /// "This is a false alarm / I trust this file": never flag it again.
@@ -264,9 +286,11 @@ impl Service {
     async fn set_option(&self, name: String, value: bool, #[zbus(header)] hdr: Header<'_>, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
         authorize(conn, &hdr, "org.maze.qlam.configure").await?;
         let d = self.d.clone();
-        // Restarting real-time protection joins threads; keep that off the
-        // bus executor.
-        std::thread::spawn(move || d.set_option(&name, value)).join().map_err(|_| err("internal error"))?.map_err(err)
+        // Restarting real-time protection joins threads and can take a
+        // while. It runs on a blocking-task thread and is awaited, so the bus
+        // keeps serving other calls meanwhile: spawning a thread and then
+        // join()ing it here blocked the executor all the same (audit QL-F9).
+        blocking::unblock(move || d.set_option(&name, value)).await.map_err(err)
     }
 
     /// frequency: "off", "daily" or "weekly"; kind: "quick" or "home".

@@ -72,6 +72,85 @@ pub fn read_from_start(fd: BorrowedFd<'_>, out: &mut Vec<u8>, max: u64) -> io::R
     }
 }
 
+/// Read a data file the daemon did not write itself (signature feeds, which
+/// the unprivileged updater owns), without following a symlink in its last
+/// component and only if it is a plain regular file of at most `max` bytes
+/// with a single name. A feed file swapped for a link to /dev/zero or
+/// /etc/shadow, a FIFO, or a hard link to someone else's file is refused
+/// instead of being read by root (audit QL-F4).
+pub fn read_data_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    read_regular(path, max, true)
+}
+
+/// Read a small file in a user's tree as root (their startup files, their
+/// user-dirs.dirs): no symlink in the last component, regular files only,
+/// at most `max` bytes. A stat-then-read let the file be swapped in between
+/// for a link to /dev/zero (an endless read) or a FIFO (a hung thread).
+/// Hard links are allowed here: refusing them would let a user hide a
+/// startup file from the persistence checks.
+pub fn read_user_file(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    read_regular(path, max, false)
+}
+
+fn read_regular(path: &Path, max: u64, single_name: bool) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let st = fstat(std::os::fd::AsFd::as_fd(&f))?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if single_name && st.st_nlink != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "file has more than one name"));
+    }
+    if st.st_size < 0 || st.st_size as u64 > max {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "file exceeds size limit"));
+    }
+    let mut out = Vec::with_capacity(st.st_size as usize);
+    // The size may grow after fstat: never read past the limit regardless.
+    f.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "file exceeds size limit"));
+    }
+    Ok(out)
+}
+
+/// Like [`read_data_file`], as UTF-8 text.
+pub fn read_data_text(path: &Path, max: u64) -> io::Result<String> {
+    String::from_utf8(read_data_file(path, max)?).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))
+}
+
+/// canonicalize() each path with the filesystem permissions of `uid`/`gid`
+/// instead of root's: a user's request must not learn, from how resolving
+/// fails, what exists where they cannot look. setfsuid/setfsgid are per
+/// thread, so this runs on a short-lived thread of its own and root's
+/// credentials elsewhere are untouched (and its file capabilities are
+/// dropped for that thread while fsuid is not 0). Supplementary groups are
+/// root's (none on a normal system), so this errs on the side of refusing.
+pub fn canonicalize_as(uid: u32, gid: u32, paths: &[String]) -> io::Result<Vec<io::Result<PathBuf>>> {
+    let paths = paths.to_vec();
+    std::thread::Builder::new()
+        .name("resolve-as".into())
+        .spawn(move || {
+            // SAFETY: plain syscalls on this thread's own credentials. Each
+            // returns the previous value; calling again reports the current.
+            let ok = unsafe {
+                libc::setfsgid(gid);
+                libc::setfsuid(uid);
+                libc::setfsgid(gid) as u32 == gid && libc::setfsuid(uid) as u32 == uid
+            };
+            if !ok {
+                return Err(io::Error::other("could not take on the caller's permissions"));
+            }
+            Ok(paths.iter().map(std::fs::canonicalize).collect())
+        })?
+        .join()
+        .map_err(|_| io::Error::other("resolver thread failed"))?
+}
+
 /// Path a descriptor refers to, as the kernel reports it.
 pub fn fd_path(fd: BorrowedFd<'_>) -> Option<PathBuf> {
     let link = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;
@@ -161,6 +240,53 @@ mod system_file_tests {
         // A path that only claims to be under /usr does not help either:
         // the file is not root's.
         assert!(!is_system_file(f.as_fd(), Path::new("/usr/bin/x")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paths_are_resolved_with_the_callers_permissions() {
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if uid == 0 {
+            return; // root reaches everything: nothing to tell apart
+        }
+        let mine = std::env::temp_dir().display().to_string();
+        let r = canonicalize_as(uid, gid, &[mine.clone(), "/root/.bashrc".into(), "/root/no-such-file".into(),
+                                            format!("{mine}/qlam-no-such-file")]).unwrap();
+        assert_eq!(r[0].as_ref().unwrap(), &std::fs::canonicalize(&mine).unwrap());
+        // Whether or not it exists, the answer for /root is the same.
+        for e in &r[1..3] {
+            assert_eq!(e.as_ref().unwrap_err().raw_os_error(), Some(libc::EACCES), "{e:?}");
+        }
+        // Where the caller can look, a missing file is simply missing.
+        assert_eq!(r[3].as_ref().unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn data_files_must_be_plain_small_regular_files() {
+        let dir = std::env::temp_dir().join(format!("qlam-datafile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.qlh");
+        std::fs::write(&ok, b"hello").unwrap();
+        assert_eq!(read_data_file(&ok, 100).unwrap(), b"hello");
+        assert_eq!(read_data_text(&ok, 100).unwrap(), "hello");
+        // Too big.
+        assert_eq!(read_data_file(&ok, 4).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        // A symlink, even to an ordinary file, or to a device.
+        let link = dir.join("link.qlh");
+        std::os::unix::fs::symlink(&ok, &link).unwrap();
+        assert!(read_data_file(&link, 100).is_err());
+        let zero = dir.join("zero.qlh");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        assert!(read_data_file(&zero, 100).is_err());
+        // A second name for the same inode.
+        let twin = dir.join("twin.qlh");
+        std::fs::hard_link(&ok, &twin).unwrap();
+        assert!(read_data_file(&twin, 100).is_err());
+        assert_eq!(read_user_file(&twin, 100).unwrap(), b"hello", "user files may have several names");
+        assert!(read_user_file(&zero, 100).is_err());
+        // A directory.
+        assert!(read_data_file(&dir, 100).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

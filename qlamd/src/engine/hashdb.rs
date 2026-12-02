@@ -26,6 +26,9 @@ pub struct HashDb {
     names: Vec<String>,
 }
 
+/// Largest hash or URL list file loaded (34 bytes a record: ~4M records).
+pub const MAX_LIST_BYTES: u64 = 128 << 20;
+
 impl HashDb {
     pub fn load_feeds() -> HashDb {
         let mut builder = Builder::default();
@@ -106,7 +109,9 @@ impl Builder {
     }
 
     pub fn read_file(&mut self, path: &Path) -> io::Result<()> {
-        let data = std::fs::read(path)?;
+        // Feed lists are written by the unprivileged updater and read here by
+        // root: plain regular files of bounded size only.
+        let data = crate::fsutil::read_data_file(path, MAX_LIST_BYTES)?;
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "corrupt hash list");
         if data.len() < 8 || &data[..8] != MAGIC {
             return Err(bad());

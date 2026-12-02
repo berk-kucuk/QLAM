@@ -203,6 +203,18 @@ pub fn restore(store: &Store, item: &QuarantineItem, out: OwnedFd, caller: u32) 
     let (mut src, key) = open_sample(item)?;
     let mut out = File::from(out);
     decode(&mut src, &key, |chunk| out.write_all(chunk))?;
+    // Give back the permissions the file had (the client creates it 0600,
+    // so a restored script or AppImage could no longer run: audit QL-F11).
+    // Permission bits only, never setuid/setgid/sticky. And only on the
+    // caller's own file: the descriptor could name any file the client may
+    // write, and root must not chmod someone else's.
+    let st = fstat(std::os::fd::AsFd::as_fd(&out))?;
+    if caller == 0 || st.st_uid == caller {
+        // SAFETY: out is an open descriptor.
+        if unsafe { libc::fchmod(out.as_raw_fd(), (item.mode & 0o777) as libc::mode_t) } != 0 {
+            log::warn!("restore {}: {}", item.original_path, io::Error::last_os_error());
+        }
+    }
     out.sync_all()?;
     // Scoped like a trust decision: restoring one's own file must not
     // switch detection of this content off for every account.
@@ -307,6 +319,31 @@ mod tests {
         assert!(!store.is_allowlisted_for(Some(1001), &item.sha256));
         assert_eq!(stored_samples(), 0);
         assert!(store.quarantine_list(None).is_empty());
+
+        // Permissions come back (an executable stays executable), without
+        // set-id bits; but only on the caller's own file.
+        let me = unsafe { libc::geteuid() };
+        let data = b"#!/bin/sh\necho restored\n";
+        let p = home.join("tool.sh");
+        std::fs::write(&p, data).unwrap();
+        std::fs::set_permissions(&p, PermissionsExt::from_mode(0o4750)).unwrap();
+        let f = File::open(&p).unwrap();
+        let item = quarantine(&store, f.as_fd(), &p, &verdict(&sha(data)), &sha(data)).unwrap();
+        drop(f);
+        let out = home.join("tool-restored.sh");
+        let fd = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out).unwrap();
+        restore(&store, &item, fd.into(), me).unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().mode() & 0o7777, 0o750);
+        let p = home.join("tool2.sh");
+        std::fs::write(&p, data).unwrap();
+        std::fs::set_permissions(&p, PermissionsExt::from_mode(0o755)).unwrap();
+        let f = File::open(&p).unwrap();
+        let item = quarantine(&store, f.as_fd(), &p, &verdict(&sha(data)), &sha(data)).unwrap();
+        drop(f);
+        let out = home.join("not-yours.sh");
+        let fd = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out).unwrap();
+        restore(&store, &item, fd.into(), me + 1).unwrap();
+        assert_eq!(std::fs::metadata(&out).unwrap().mode() & 0o777, 0o600, "someone else's file: untouched");
 
         // Content no longer what was scanned: nothing happens.
         let p = home.join("changed.bin");

@@ -38,8 +38,8 @@
 //!   3. If the reader, an exec worker or the watchdog ends anyway (returns or
 //!      panics), the whole process exits at once (supervise.rs). The kernel
 //!      then allows every pending event, and systemd restarts the daemon.
-//!   4. Descriptors are bounded: write scans queue a path and file identity,
-//!      not a descriptor ([`ScanJob`]); exec checks beyond
+//!   4. Descriptors are bounded: write scans queue a path, file identity
+//!      and kernel file handle, not a descriptor ([`ScanJob`]); exec checks beyond
 //!      [`exec_backlog_limit`] are allowed on the spot; the service raises
 //!      its descriptor limit to 524288.
 
@@ -60,7 +60,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TrySendError};
 
 use crate::config::{Config, Scope};
-use crate::engine::{archive, Severity, Verdict};
+use crate::engine::{archive, looks_runnable, Severity, Verdict, HASH_ONLY_MAX};
+use crate::fhandle::{self, handle_of, Handle};
 use crate::fsutil;
 use crate::guard::{Guard, Trigger};
 use crate::supervise::{fatal, spawn_critical};
@@ -68,7 +69,7 @@ use crate::supervise::{fatal, spawn_critical};
 /// Filesystems never marked: pseudo filesystems, and FUSE (root usually
 /// can't read other users' FUSE mounts, and blocking exec on a FUSE mount
 /// whose server is the process being exec'd can deadlock).
-const SKIP_FSTYPES: &[&str] = &[
+pub(crate) const SKIP_FSTYPES: &[&str] = &[
     "proc", "sysfs", "cgroup", "cgroup2", "devpts", "devtmpfs", "mqueue", "debugfs", "tracefs",
     "securityfs", "pstore", "bpf", "configfs", "fusectl", "binfmt_misc", "autofs", "hugetlbfs",
     "efivarfs", "nsfs", "rpc_pipefs", "ramfs", "squashfs",
@@ -117,6 +118,9 @@ pub struct Stats {
     pub writes_skipped: AtomicU64,
     /// Written files not scanned because the write queue was full.
     pub dropped: AtomicU64,
+    /// Written files found again by their file handle because they had been
+    /// renamed before their scan (finished browser downloads).
+    pub writes_moved: AtomicU64,
 }
 
 /// How many exec checks may wait in the queue, each holding a descriptor.
@@ -203,6 +207,36 @@ struct ScanJob {
     pid: i32,
     /// An exec notification rather than a write.
     exec: bool,
+    /// To find the file again if it is renamed before its scan.
+    handle: Option<Handle>,
+}
+
+// ── Finding a renamed file again ─────────────────────────────────────────
+
+/// Browsers write a download to `x.part` / `x.crdownload`, close it and
+/// rename it to `x` a moment later. The close-write event names the
+/// temporary file, so by the time its (idle-priority) scan reopened it by
+/// that path it was gone, and finished downloads were in practice never
+/// scanned until someone ran them (audit QL-F1). Each write job carries the
+/// file's handle, which finds the same file under its new name.
+/// Open the file `h` names, if it is still the file that was written: same
+/// device, inode, size and mtime. Not ctime: renaming changes it on most
+/// filesystems, and the rename is the whole point. A rewrite changes size
+/// or mtime and gets a close-write event of its own. Returns the file and
+/// its current path. Needs CAP_DAC_READ_SEARCH.
+fn reopen_moved(h: &Handle, key: &FileKey) -> Option<(File, PathBuf)> {
+    let file = fhandle::open(h, key.dev)?;
+    let st = fsutil::fstat(file.as_fd()).ok()?;
+    let same = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st.st_nlink > 0
+        && (st.st_dev, st.st_ino, st.st_size, (st.st_mtime, st.st_mtime_nsec))
+            == (key.dev, key.ino, key.size, key.mtime);
+    if !same {
+        return None;
+    }
+    let path = fsutil::fd_path(file.as_fd())?;
+    // A path the kernel cannot express from our root reads back relative.
+    path.is_absolute().then_some((file, path))
 }
 
 /// Open a written file again for its background scan — but only if it is
@@ -286,12 +320,17 @@ impl Shared {
     }
 
     /// Verdict for an open file, from cache when possible. None on read error
-    /// or when the file is over the size limit (treated as allowed).
+    /// or when the file is too big even for a hash check (treated as
+    /// allowed). Over the scan limit, a program is checked by hash only.
     /// `archives`: also look inside archives (background scans only; the
     /// exec path must stay quick, and archives aren't executed).
     fn verdict(&self, fd: BorrowedFd<'_>, path: &Path, archives: bool, buf: &mut Vec<u8>) -> Option<(Cached, Option<Verdict>)> {
         let st = fsutil::fstat(fd).ok()?;
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_size as u64 > self.max_size {
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return None;
+        }
+        let large = st.st_size as u64 > self.max_size;
+        if large && (st.st_size as u64 > HASH_ONLY_MAX || !looks_runnable(fd, st.st_mode)) {
             return None;
         }
         let key = FileKey::of(&st);
@@ -299,7 +338,7 @@ impl Shared {
         if let Some(c) = self.cache.get(&key, generation) {
             return Some((c, None));
         }
-        match self.guard.engine.scan_fd(fd, path, self.max_size, archive_limits(archives), buf) {
+        match self.fresh_verdict(fd, path, large, archives, buf) {
             Ok(v) => {
                 let c = (v.severity, v.is_confirmed());
                 self.cache.put(key, generation, c);
@@ -309,6 +348,17 @@ impl Shared {
                 log::debug!("scan: {e}");
                 None
             }
+        }
+    }
+}
+
+impl Shared {
+    fn fresh_verdict(&self, fd: BorrowedFd<'_>, path: &Path, large: bool, archives: bool,
+                     buf: &mut Vec<u8>) -> io::Result<Verdict> {
+        if large {
+            self.guard.engine.hash_only(fd, HASH_ONLY_MAX)
+        } else {
+            self.guard.engine.scan_fd(fd, path, self.max_size, archive_limits(archives), buf)
         }
     }
 }
@@ -645,7 +695,7 @@ fn reader(s: Arc<Shared>, scope: Scope, stop_fd: RawFd, exec_tx: Sender<Job>, bg
                 // Note what was written and let the descriptor go now (it
                 // closes when `fd` drops at the end of this iteration).
                 let Ok(st) = fsutil::fstat(fd.as_fd()) else { continue };
-                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_size as u64 > s.max_size {
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_size as u64 > HASH_ONLY_MAX {
                     continue;
                 }
                 let key = FileKey::of(&st);
@@ -663,7 +713,8 @@ fn reader(s: Arc<Shared>, scope: Scope, stop_fd: RawFd, exec_tx: Sender<Job>, bg
                     recent.retain(|_, (t, _)| now.duration_since(*t) < WRITE_DEBOUNCE);
                 }
                 recent.insert(path.clone(), (now, key));
-                let job = ScanJob { path, key, pid: m.pid, exec };
+                let handle = if exec { None } else { handle_of(fd.as_fd()) };
+                let job = ScanJob { path, key, pid: m.pid, exec, handle };
                 if let Err(TrySendError::Full(_)) = bg_tx.try_send(job) {
                     s.stats.dropped.fetch_add(1, Ordering::Relaxed);
                 }
@@ -741,7 +792,21 @@ fn scan_worker(s: Arc<Shared>, rx: Receiver<ScanJob>) {
     fsutil::lower_priority(fsutil::IoPriority::Idle, 19);
     let mut buf = Vec::new();
     for job in rx {
-        let Some(file) = reopen(&job.path, &job.key) else { continue };
+        let (file, path) = match reopen(&job.path, &job.key) {
+            Some(f) => (f, job.path),
+            // reopen() refused it: gone, replaced, rewritten — or renamed.
+            // A rename changes ctime, so even when the event already reads
+            // back the new name (the rename beat the reader), reopen() says
+            // no. reopen_moved() tells the cases apart by size and mtime.
+            None => match job.handle.as_ref().and_then(|h| reopen_moved(h, &job.key)) {
+                Some((f, p)) => {
+                    s.stats.writes_moved.fetch_add(1, Ordering::Relaxed);
+                    (f, p)
+                }
+                None => continue,
+            },
+        };
+        let job = ScanJob { path, handle: None, ..job };
         if !job.exec {
             let Ok(st) = fsutil::fstat(file.as_fd()) else { continue };
             if !worth_scanning(&file, st.st_mode, st.st_size, &job.path) {
@@ -780,10 +845,13 @@ fn report(
         Some((_, Some(v))) => v,
         // Cached non-clean verdict: rescan to get the name for the report.
         // Rare (the file was already handled), so the cost doesn't matter.
-        Some((_, None)) => match s.guard.engine.scan_fd(fd, path, s.max_size, archive_limits(matches!(trigger, Trigger::Write { .. })), buf) {
-            Ok(v) if v.severity != Severity::Clean => v,
-            _ => return,
-        },
+        Some((_, None)) => {
+            let large = fsutil::fstat(fd).is_ok_and(|st| st.st_size as u64 > s.max_size);
+            match s.fresh_verdict(fd, path, large, matches!(trigger, Trigger::Write { .. }), buf) {
+                Ok(v) if v.severity != Severity::Clean => v,
+                _ => return,
+            }
+        }
     };
     s.guard.handle(fd, path, &verdict, trigger);
 }
@@ -831,7 +899,7 @@ fn read_mounts() -> Vec<Mount> {
 }
 
 /// mountinfo escapes space, tab, newline and backslash as \ooo.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1098,6 +1166,45 @@ mod tests {
         assert!(stats.exec_checked.load(Ordering::Relaxed) > before, "exec not checked: reader gone?");
 
         rt.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_renamed_download_is_found_again_by_its_handle() {
+        let dir = std::env::temp_dir().join(format!("qlam-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("tool.part");
+        std::fs::write(&part, b"downloaded").unwrap();
+        let f = File::open(&part).unwrap();
+        let key = FileKey::of(&fsutil::fstat(f.as_fd()).unwrap());
+        let Some(h) = handle_of(f.as_fd()) else {
+            eprintln!("skipped: {} has no file handle support", dir.display());
+            return;
+        };
+        drop(f);
+        // Finding a directory on the file's filesystem needs no privilege.
+        assert!(fhandle::mount_dir(h.mount_id, key.dev).is_some(), "mount of the temp dir");
+        assert!(fhandle::mount_dir(-1, key.dev).is_some(), "found by device when the id is unknown");
+        let done = dir.join("tool");
+        std::fs::rename(&part, &done).unwrap();
+        assert!(reopen(&part, &key).is_none(), "the old name is gone");
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped the open_by_handle_at part: needs root (CAP_DAC_READ_SEARCH)");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let (mut file, path) = reopen_moved(&h, &key).expect("found under the new name");
+        assert_eq!(path, std::fs::canonicalize(&done).unwrap());
+        let mut s = String::new();
+        io::Read::read_to_string(&mut file, &mut s).unwrap();
+        assert_eq!(s, "downloaded");
+        // Rewritten after the event: not the file that was written.
+        std::fs::write(&done, b"something else entirely").unwrap();
+        assert!(reopen_moved(&h, &key).is_none(), "rewritten");
+        // Deleted.
+        std::fs::remove_file(&done).unwrap();
+        assert!(reopen_moved(&h, &key).is_none(), "deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

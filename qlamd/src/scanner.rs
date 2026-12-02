@@ -25,6 +25,8 @@ const ONDEMAND_MAX_SIZE: u64 = 100 * 1024 * 1024;
 
 pub struct User {
     pub uid: u32,
+    /// Primary group.
+    pub gid: u32,
     pub name: String,
     pub home: PathBuf,
 }
@@ -39,14 +41,17 @@ impl User {
             return None;
         }
         let cstr = |p: *const libc::c_char| unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned();
-        Some(User { uid, name: cstr(pw.pw_name), home: PathBuf::from(cstr(pw.pw_dir)) })
+        Some(User { uid, gid: pw.pw_gid, name: cstr(pw.pw_name), home: PathBuf::from(cstr(pw.pw_dir)) })
     }
 
     /// Localised XDG directory (e.g. "İndirilenler"), falling back to the
     /// English default.
     fn xdg_dir(&self, key: &str, default: &str) -> PathBuf {
         let conf = self.home.join(".config/user-dirs.dirs");
-        if let Ok(text) = std::fs::read_to_string(conf) {
+        // The user's own file, read as root: by descriptor, bounded.
+        if let Ok(text) = crate::fsutil::read_user_file(&conf, 64 * 1024)
+            .and_then(|b| String::from_utf8(b).map_err(|_| io::Error::from(io::ErrorKind::InvalidData)))
+        {
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
                     let v = v.trim().trim_matches('"');
@@ -125,15 +130,25 @@ impl Scanner {
 
     /// Start a scan job. `targets` must already be authorised and resolved;
     /// `persistence_home` adds the persistence checks for that user.
-    pub fn start(self: &Arc<Self>, user: User, kind: &str, targets: Vec<PathBuf>, scope: Scope, persistence_home: bool) -> String {
-        let (rec, cancel) = self.register(&user, kind, &targets);
+    ///
+    /// Refused while the caller already has a scan running, or while
+    /// [`MAX_JOBS`] run in all: every job holds a read buffer of up to
+    /// 100 MB plus archive members, and with no limit any user could start
+    /// enough of them to get the service killed for memory, and real-time
+    /// protection with it (audit QL-F3).
+    pub fn start(self: &Arc<Self>, user: User, kind: &str, targets: Vec<PathBuf>, scope: Scope, persistence_home: bool) -> Result<String, String> {
+        let (rec, cancel) = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+            admit(&jobs, user.uid)?;
+            self.register_locked(&mut jobs, &user, kind, &targets)
+        };
         let id = rec.id.clone();
         let me = self.clone();
         std::thread::Builder::new()
             .name(format!("scan-{}", &id[..8]))
             .spawn(move || me.run_job(rec, cancel, user, targets, scope, persistence_home))
             .expect("spawn scan thread");
-        id
+        Ok(id)
     }
 
     /// Run a scan job on the calling thread (scheduled scans, which run one
@@ -149,9 +164,15 @@ impl Scanner {
     }
 
     fn register(&self, user: &User, kind: &str, targets: &[PathBuf]) -> (ScanRecord, Arc<AtomicBool>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        self.register_locked(&mut jobs, user, kind, targets)
+    }
+
+    fn register_locked(&self, jobs: &mut HashMap<String, (u32, Arc<AtomicBool>)>, user: &User, kind: &str,
+                       targets: &[PathBuf]) -> (ScanRecord, Arc<AtomicBool>) {
         let id = uuid::Uuid::new_v4().to_string();
         let cancel = Arc::new(AtomicBool::new(false));
-        self.jobs.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), (user.uid, cancel.clone()));
+        jobs.insert(id.clone(), (user.uid, cancel.clone()));
         let rec = ScanRecord {
             id,
             uid: user.uid,
@@ -228,6 +249,21 @@ impl Scanner {
         self.guard.notify(Notice::ScanFinished { id: rec.id.clone() });
         rec
     }
+}
+
+/// Scans that may run at once, all users together (scheduled scans
+/// included). Each user may run one.
+pub const MAX_JOBS: usize = 2;
+
+/// Whether `uid` may start another on-demand scan now.
+fn admit(jobs: &HashMap<String, (u32, Arc<AtomicBool>)>, uid: u32) -> Result<(), String> {
+    if jobs.values().any(|(owner, _)| *owner == uid) {
+        return Err("a scan of yours is already running; wait for it to finish or cancel it".into());
+    }
+    if jobs.len() >= MAX_JOBS {
+        return Err("other scans are running; try again when they have finished".into());
+    }
+    Ok(())
 }
 
 /// What [`walk_fds`] hands to its caller.
@@ -433,7 +469,22 @@ impl Walker<'_> {
                 guard.handle(file.as_fd(), path, &v, Trigger::Scan);
             }
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {}
+            // Too big to read whole: a program is still checked by hash.
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                let runnable = crate::fsutil::fstat(file.as_fd())
+                    .is_ok_and(|st| crate::engine::looks_runnable(file.as_fd(), st.st_mode));
+                if runnable {
+                    match guard.engine.hash_only(file.as_fd(), crate::engine::HASH_ONLY_MAX) {
+                        Ok(v) if v.severity != Severity::Clean => {
+                            self.prog.detections += 1;
+                            guard.handle(file.as_fd(), path, &v, Trigger::Scan);
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {}
+                        Err(_) => self.prog.errors += 1,
+                    }
+                }
+            }
             Err(_) => self.prog.errors += 1,
         }
         crate::fsutil::trim_buffer(&mut self.buf);
@@ -485,6 +536,20 @@ mod tests {
             Visit::Error => errors += 1,
         });
         (seen, errors)
+    }
+
+    #[test]
+    fn scans_are_limited_per_user_and_in_total() {
+        let mut jobs: HashMap<String, (u32, Arc<AtomicBool>)> = HashMap::new();
+        assert!(admit(&jobs, 1000).is_ok());
+        jobs.insert("a".into(), (1000, Arc::new(AtomicBool::new(false))));
+        assert!(admit(&jobs, 1000).is_err(), "one scan per user");
+        assert!(admit(&jobs, 1001).is_ok());
+        jobs.insert("b".into(), (1001, Arc::new(AtomicBool::new(false))));
+        assert!(admit(&jobs, 1002).is_err(), "global limit");
+        assert!(admit(&jobs, 0).is_err(), "root counts too");
+        jobs.remove("a");
+        assert!(admit(&jobs, 1000).is_ok());
     }
 
     #[test]

@@ -39,6 +39,26 @@ pub struct Event {
     /// user, "gone" when the file no longer exists, or "cleared" when the
     /// current signatures no longer flag it.
     pub resolution: String,
+    /// Identity of the flagged file (0/""): device, inode and kernel file
+    /// handle (see fhandle.rs), so the finding can follow the file when it
+    /// is moved instead of closing as "gone". Never sent to clients.
+    #[serde(skip)]
+    pub dev: u64,
+    #[serde(skip)]
+    pub ino: u64,
+    #[serde(skip)]
+    pub fh: String,
+}
+
+/// An open finding about a file's content, with the file's identity.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FileFinding {
+    pub path: String,
+    pub detection: String,
+    /// 0 when unknown (findings from before 2.2.6): path-only.
+    pub dev: u64,
+    pub ino: u64,
+    pub fh: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,7 +102,8 @@ CREATE TABLE IF NOT EXISTS events (
     ts INTEGER NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, uid INTEGER NOT NULL,
     severity TEXT NOT NULL, confirmed INTEGER NOT NULL, detection TEXT NOT NULL, engine TEXT NOT NULL,
     sha256 TEXT NOT NULL, process TEXT NOT NULL, action TEXT NOT NULL,
-    resolution TEXT NOT NULL DEFAULT '');
+    resolution TEXT NOT NULL DEFAULT '',
+    dev INTEGER NOT NULL DEFAULT 0, ino INTEGER NOT NULL DEFAULT 0, fh TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS events_uid_ts ON events(uid, ts);
 CREATE TABLE IF NOT EXISTS quarantine (
     id TEXT PRIMARY KEY, ts INTEGER NOT NULL, original_path TEXT NOT NULL,
@@ -108,7 +129,12 @@ impl Store {
         db.execute_batch(SCHEMA)?;
         // Databases created before the resolution column existed.
         let _ = db.execute("ALTER TABLE events ADD COLUMN resolution TEXT NOT NULL DEFAULT ''", []);
+        // ... and before file identities were recorded (2.2.6).
+        let _ = db.execute("ALTER TABLE events ADD COLUMN dev INTEGER NOT NULL DEFAULT 0", []);
+        let _ = db.execute("ALTER TABLE events ADD COLUMN ino INTEGER NOT NULL DEFAULT 0", []);
+        let _ = db.execute("ALTER TABLE events ADD COLUMN fh TEXT NOT NULL DEFAULT ''", []);
         db.execute("DELETE FROM events WHERE ts < ?1", params![now() - EVENT_RETENTION_SECS])?;
+        // (and every few hours while running: see Store::prune)
         // A scan still "running" at startup died with the previous process.
         db.execute("UPDATE scans SET status = 'failed' WHERE status = 'running'", [])?;
         let allow = {
@@ -117,6 +143,14 @@ impl Store {
             rows.collect::<Result<HashSet<_>, _>>()?
         };
         Ok(Store { db: Mutex::new(db), allow: RwLock::new(allow) })
+    }
+
+    /// Drop events past the retention period. At startup and periodically:
+    /// a daemon that runs for months must not keep them all.
+    pub fn prune(&self) {
+        if let Err(e) = self.conn().execute("DELETE FROM events WHERE ts < ?1", params![now() - EVENT_RETENTION_SECS]) {
+            log::error!("prune: {e}");
+        }
     }
 
     pub fn in_memory() -> Store {
@@ -166,9 +200,11 @@ impl Store {
     pub fn add_event(&self, e: &Event) -> i64 {
         let db = self.conn();
         let r = db.execute(
-            "INSERT INTO events (ts, kind, path, uid, severity, confirmed, detection, engine, sha256, process, action)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![e.ts, e.kind, e.path, e.uid, e.severity, e.confirmed, e.detection, e.engine, e.sha256, e.process, e.action],
+            "INSERT INTO events (ts, kind, path, uid, severity, confirmed, detection, engine, sha256, process, action,
+                                 dev, ino, fh)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![e.ts, e.kind, e.path, e.uid, e.severity, e.confirmed, e.detection, e.engine, e.sha256, e.process, e.action,
+                    e.dev as i64, e.ino as i64, e.fh],
         );
         match r {
             Ok(_) => db.last_insert_rowid(),
@@ -268,7 +304,8 @@ impl Store {
         let db = self.conn();
         let Ok(mut stmt) = db.prepare(
             "SELECT DISTINCT path FROM events WHERE resolution = ''
-             AND kind IN ('blocked', 'warning', 'suspicious', 'persistence')",
+             AND kind IN ('blocked', 'warning', 'suspicious', 'persistence')
+             AND (sha256 = '' OR dev = 0)",
         ) else {
             return Vec::new();
         };
@@ -276,25 +313,66 @@ impl Store {
         rows.map(|it| it.flatten().collect()).unwrap_or_default()
     }
 
-    /// (path, detection) of open findings about a file's content.
-    pub fn open_content_findings(&self) -> Vec<(String, String)> {
+    /// Open findings about a file's content, with the file's identity.
+    /// (`open_paths` lists the path-only ones: persistence entries, and
+    /// findings recorded before identities were.)
+    pub fn open_content_findings(&self) -> Vec<FileFinding> {
         let db = self.conn();
         let Ok(mut stmt) = db.prepare(
-            "SELECT DISTINCT path, detection FROM events WHERE resolution = '' AND sha256 != ''
+            "SELECT DISTINCT path, detection, dev, ino, fh FROM events WHERE resolution = '' AND sha256 != ''
              AND kind IN ('blocked', 'warning', 'suspicious')",
         ) else {
             return Vec::new();
         };
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+        let rows = stmt.query_map([], |r| {
+            Ok(FileFinding {
+                path: r.get(0)?,
+                detection: r.get(1)?,
+                dev: r.get::<_, i64>(2)? as u64,
+                ino: r.get::<_, i64>(3)? as u64,
+                fh: r.get(4)?,
+            })
+        });
         rows.map(|it| it.flatten().collect()).unwrap_or_default()
     }
 
-    /// Settle the open findings about `path` with detection `detection`.
-    pub fn resolve_detection(&self, path: &str, detection: &str, resolution: &str) {
+    /// The file of open findings at `old` (identified by dev/ino) is now at
+    /// `new`: the findings follow it.
+    pub fn move_findings(&self, old: &str, dev: u64, ino: u64, new: &str) {
         let r = self.conn().execute(
-            "UPDATE events SET resolution = ?1 WHERE resolution = '' AND path = ?2 AND detection = ?3",
-            params![resolution, path, detection],
+            "UPDATE events SET path = ?1 WHERE resolution = '' AND path = ?2 AND dev = ?3 AND ino = ?4",
+            params![new, old, dev as i64, ino as i64],
         );
+        if let Err(e) = r {
+            log::error!("move findings: {e}");
+        }
+    }
+
+    /// Settle the open findings about the file `dev`/`ino` that was at `path`.
+    pub fn resolve_file(&self, path: &str, dev: u64, ino: u64, resolution: &str) {
+        let r = self.conn().execute(
+            "UPDATE events SET resolution = ?1 WHERE resolution = '' AND path = ?2 AND dev = ?3 AND ino = ?4",
+            params![resolution, path, dev as i64, ino as i64],
+        );
+        if let Err(e) = r {
+            log::error!("resolve: {e}");
+        }
+    }
+
+    /// Settle the open findings about `path` with detection `detection`.
+    /// `file`: only the findings about that (dev, ino), when known.
+    pub fn resolve_detection(&self, path: &str, detection: &str, file: Option<(u64, u64)>, resolution: &str) {
+        let r = match file {
+            Some((dev, ino)) => self.conn().execute(
+                "UPDATE events SET resolution = ?1 WHERE resolution = '' AND path = ?2 AND detection = ?3
+                 AND dev = ?4 AND ino = ?5",
+                params![resolution, path, detection, dev as i64, ino as i64],
+            ),
+            None => self.conn().execute(
+                "UPDATE events SET resolution = ?1 WHERE resolution = '' AND path = ?2 AND detection = ?3",
+                params![resolution, path, detection],
+            ),
+        };
         if let Err(e) = r {
             log::error!("resolve: {e}");
         }
@@ -412,7 +490,7 @@ impl Store {
 }
 
 const EVENT_COLS: &str =
-    "id, ts, kind, path, uid, severity, confirmed, detection, engine, sha256, process, action, resolution";
+    "id, ts, kind, path, uid, severity, confirmed, detection, engine, sha256, process, action, resolution, dev, ino, fh";
 
 fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {
@@ -429,6 +507,9 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         process: r.get(10)?,
         action: r.get(11)?,
         resolution: r.get(12)?,
+        dev: r.get::<_, i64>(13)? as u64,
+        ino: r.get::<_, i64>(14)? as u64,
+        fh: r.get(15)?,
     })
 }
 
@@ -479,10 +560,59 @@ mod tests {
         s.add_event(&ev("Rule.A"));
         s.add_event(&ev("Rule.B"));
         s.add_event(&finding("/tmp/y", "persistence")); // no content: not rechecked
-        let mut open = s.open_content_findings();
-        open.sort();
-        assert_eq!(open, [("/tmp/x".to_string(), "Rule.A".to_string()), ("/tmp/x".into(), "Rule.B".into())]);
-        s.resolve_detection("/tmp/x", "Rule.A", "cleared");
-        assert_eq!(s.open_content_findings(), [("/tmp/x".to_string(), "Rule.B".to_string())]);
+        let pairs = |s: &Store| {
+            let mut v: Vec<(String, String)> = s.open_content_findings().into_iter().map(|f| (f.path, f.detection)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(pairs(&s), [("/tmp/x".to_string(), "Rule.A".to_string()), ("/tmp/x".into(), "Rule.B".into())]);
+        s.resolve_detection("/tmp/x", "Rule.A", None, "cleared");
+        assert_eq!(pairs(&s), [("/tmp/x".to_string(), "Rule.B".to_string())]);
+    }
+
+    #[test]
+    fn findings_follow_their_file_by_identity() {
+        let s = Store::in_memory();
+        let ev = |path: &str, ino: u64| Event { sha256: "ab".into(), dev: 5, ino, fh: "1:aa".into(), detection: "R".into(),
+                                               ..finding(path, "warning") };
+        s.add_event(&ev("/home/u/x", 10));
+        s.add_event(&ev("/home/u/x", 11)); // an older file at the same path
+        let f = s.open_content_findings();
+        assert!(f.iter().any(|f| (f.dev, f.ino, f.fh.as_str()) == (5, 10, "1:aa")), "identity stored: {f:?}");
+        // Path-only listing leaves identified findings to the identity sweep.
+        assert!(s.open_paths().is_empty());
+        s.move_findings("/home/u/x", 5, 10, "/home/u/.cache/x");
+        let mut paths: Vec<(String, u64)> = s.open_content_findings().into_iter().map(|f| (f.path, f.ino)).collect();
+        paths.sort();
+        assert_eq!(paths, [("/home/u/.cache/x".to_string(), 10), ("/home/u/x".into(), 11)]);
+        s.resolve_file("/home/u/x", 5, 11, "gone");
+        assert_eq!(s.open_content_findings().len(), 1);
+        // Never sent to clients.
+        let json = serde_json::to_string(&s.events(None, 10)).unwrap();
+        assert!(!json.contains("\"fh\"") && !json.contains("\"ino\""), "{json}");
+    }
+
+    #[test]
+    fn databases_from_before_identities_are_upgraded() {
+        let dir = std::env::temp_dir().join(format!("qlam-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qlam.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,
+                kind TEXT NOT NULL, path TEXT NOT NULL, uid INTEGER NOT NULL, severity TEXT NOT NULL,
+                confirmed INTEGER NOT NULL, detection TEXT NOT NULL, engine TEXT NOT NULL, sha256 TEXT NOT NULL,
+                process TEXT NOT NULL, action TEXT NOT NULL, resolution TEXT NOT NULL DEFAULT '');").unwrap();
+            db.execute("INSERT INTO events (ts, kind, path, uid, severity, confirmed, detection, engine, sha256, process, action)
+                        VALUES (?1, 'warning', '/tmp/old', 1000, 'malicious', 0, 'R', 'yara', 'ab', '', '')", params![now()]).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let f = s.open_content_findings();
+        assert_eq!((f[0].path.as_str(), f[0].dev), ("/tmp/old", 0));
+        // Old findings stay path-only.
+        assert_eq!(s.open_paths(), ["/tmp/old"]);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,18 @@
     </defaults>
   </action>
 
+  <action id="org.maze.qlam.quarantine-any">
+    <description>Move another user's files to quarantine</description>
+    <description xml:lang="tr">Başka bir kullanıcının dosyalarını karantinaya alın</description>
+    <message>Authentication is required to quarantine a file that belongs to another user</message>
+    <message xml:lang="tr">Başka bir kullanıcıya ait bir dosyayı karantinaya almak için kimlik doğrulaması gerekiyor</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
   <action id="org.maze.qlam.restore">
     <description>Restore a file from quarantine</description>
     <description xml:lang="tr">Karantinadaki bir dosyayı geri yükleyin</description>

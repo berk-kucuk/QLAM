@@ -257,6 +257,12 @@ def row(*widgets, spacing: int = 10, stretch_at: int | None = None) -> QHBoxLayo
 
 def label(text: str, obj: str = "", wrap: bool = False, selectable: bool = False) -> QLabel:
     lb = QLabel(text)
+    # Plain text unless a caller opts in: QLabel's default (AutoText)
+    # renders anything that looks like HTML, and labels show file names and
+    # detection details an attacker chooses — a file named
+    # '<a href="…">Click to restore protection</a>' became a link in Qlam's
+    # own window (audit QL-F7). Callers with markup set RichText themselves.
+    lb.setTextFormat(Qt.TextFormat.PlainText)
     if obj:
         lb.setObjectName(obj)
     lb.setWordWrap(wrap)

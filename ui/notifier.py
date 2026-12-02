@@ -6,6 +6,8 @@ falls back to the tray balloon when there is none.
 """
 from __future__ import annotations
 
+import html
+
 from PyQt6.QtCore import QMetaType, QObject, pyqtSignal, pyqtSlot
 from PyQt6.QtDBus import QDBusArgument, QDBusConnection, QDBusInterface, QDBusMessage
 
@@ -28,6 +30,9 @@ class Notifier(QObject):
 
     def notify(self, event_id: int, title: str, body: str,
                actions: list[tuple[str, str]], critical: bool = False) -> None:
+        # Notification bodies are markup (Plasma renders links and more) and
+        # carry file names an attacker chooses: always escaped (audit QL-F7).
+        body = html.escape(body, quote=False)
         flat: list[str] = []
         for key, label in actions:
             flat += [key, label]

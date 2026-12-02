@@ -1,6 +1,6 @@
 [package]
 name = "qlamd"
-version = "2.2.4"
+version = "3.0.0"
 edition = "2021"
 description = "Qlam on-access antivirus daemon"
 license = "MIT"
@@ -8,6 +8,8 @@ rust-version = "1.85"
 
 [dependencies]
 arc-swap = "1.9"
+# Already in the tree through zbus: runs blocking work off the bus executor.
+blocking = "1.7"
 bzip2 = "0.6"
 crossbeam-channel = "0.5"
 flate2 = "1.1"

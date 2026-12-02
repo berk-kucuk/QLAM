@@ -23,7 +23,7 @@ pub mod origin;
 pub mod yara;
 
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -89,6 +89,22 @@ pub struct Match {
 /// the hash of an empty or near-empty file would otherwise flag every such
 /// file on the system.
 const MIN_HASH_MATCH_SIZE: usize = 64;
+
+/// Files over the scan size limit are still checked by hash, up to this
+/// size, when they look like programs (see [`looks_runnable`]).
+pub const HASH_ONLY_MAX: u64 = 1 << 30;
+
+/// An exec bit, or an ELF or "#!" header: worth a hash check even when too
+/// big for a full scan. (Big videos and disk images are not.)
+pub fn looks_runnable(fd: BorrowedFd<'_>, st_mode: u32) -> bool {
+    if st_mode & 0o111 != 0 {
+        return true;
+    }
+    let mut head = [0u8; 4];
+    // SAFETY: fd is open and head is writable for its length.
+    let n = unsafe { libc::pread(fd.as_raw_fd(), head.as_mut_ptr().cast(), head.len(), 0) };
+    n == 4 && (head == *b"\x7fELF" || head.starts_with(b"#!"))
+}
 
 /// Text joining a detection name and the archive member it was found in.
 /// The app splits on it to explain the finding.
@@ -213,6 +229,54 @@ impl Engine {
         Ok(best)
     }
 
+    /// Check a file too big to read into memory (over the scan size limit)
+    /// against the known-malware hashes only, streaming it through SHA-256
+    /// up to `limit` bytes. Big samples exist (Go and Rust malware, bundled
+    /// tools); before this, a file over 50 MB was not checked at all, not
+    /// even by hash (audit QL-F12). Patterns are not run: they need the
+    /// content in memory.
+    pub fn hash_only(&self, fd: BorrowedFd<'_>, limit: u64) -> io::Result<Verdict> {
+        let st = crate::fsutil::fstat(fd)?;
+        if st.st_size < 0 || st.st_size as u64 > limit {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "file exceeds hash limit"));
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut off: u64 = 0;
+        loop {
+            // SAFETY: fd is open and buf is writable for its length.
+            let n = unsafe { libc::pread(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), off as libc::off_t) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n as usize]);
+            off += n as u64;
+            if off > limit {
+                return Err(io::Error::new(io::ErrorKind::FileTooLarge, "file exceeds hash limit"));
+            }
+        }
+        let sha256 = hex::encode(hasher.finalize());
+        if self.store.is_allowlisted_for(Some(st.st_uid), &sha256) {
+            return Ok(Verdict::clean(sha256));
+        }
+        let sigs = self.sigs.load();
+        if sigs.known_good.contains(&sha256) {
+            return Ok(Verdict::clean(sha256));
+        }
+        if let Some(family) = sigs.hashes.lookup_hex(&sha256) {
+            let m = Match { severity: Severity::Malicious, confirmed: true, name: format!("{family} (known sample)") };
+            return Ok(Verdict::found(m, "hash", &sha256));
+        }
+        Ok(Verdict::clean(sha256))
+    }
+
     /// The strongest finding among the members of the archive in `data`.
     /// `sha256` is the archive's own: the finding is about the archive file,
     /// which is what the user can quarantine or trust.
@@ -291,4 +355,35 @@ fn origin_match(sigs: &Signatures, fd: BorrowedFd<'_>) -> Option<Match> {
         format!("URLhaus.MalwareDownload.{tag}")
     };
     Some(Match { severity: Severity::Malicious, confirmed: false, name })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+
+    #[test]
+    fn big_programs_are_hashed_without_reading_them_whole() {
+        let dir = std::env::temp_dir().join(format!("qlam-hashonly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big");
+        // Several read chunks, not a multiple of the chunk size.
+        let mut data = b"\x7fELF".to_vec();
+        data.extend((0..(3 << 20) + 77).map(|i| (i % 251) as u8));
+        std::fs::write(&p, &data).unwrap();
+        let f = std::fs::File::open(&p).unwrap();
+        let engine = Engine::new("/nonexistent/clamd.ctl", Arc::new(Store::in_memory()));
+        let v = engine.hash_only(f.as_fd(), HASH_ONLY_MAX).unwrap();
+        assert_eq!(v.sha256, hex::encode(Sha256::digest(&data)));
+        assert_eq!(v.severity, Severity::Clean);
+        assert_eq!(engine.hash_only(f.as_fd(), 1 << 20).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        assert!(looks_runnable(f.as_fd(), 0o644), "ELF header");
+        let txt = dir.join("video.mkv");
+        std::fs::write(&txt, b"\x1a\x45\xdf\xa3 not a program").unwrap();
+        let t = std::fs::File::open(&txt).unwrap();
+        assert!(!looks_runnable(t.as_fd(), 0o644));
+        assert!(looks_runnable(t.as_fd(), 0o755), "exec bit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

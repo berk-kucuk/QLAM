@@ -39,6 +39,9 @@ pub const HEUR_MIN_STRONG: i64 = 25;
 /// Name prefix of heuristic findings.
 pub const HEUR_NAME: &str = "Qlam.Heur.ELF";
 
+/// Largest rule file loaded (YARA Forge core, Linux selection: well under 1 MB).
+const MAX_RULE_FILE_BYTES: u64 = 32 << 20;
+
 pub struct YaraRules {
     rules: Option<Rules>,
     count: usize,
@@ -62,7 +65,15 @@ impl YaraRules {
         let mut compiler = Compiler::new();
         let mut loaded = 0;
         for (path, bundled) in files {
-            let Ok(src) = std::fs::read_to_string(path) else { continue };
+            // Feed rules are written by the unprivileged updater and compiled
+            // here by root: plain regular files of bounded size only.
+            let src = match crate::fsutil::read_data_text(path, MAX_RULE_FILE_BYTES) {
+                Ok(src) => src,
+                Err(e) => {
+                    log::warn!("yara: skipping {}: {e}", path.display());
+                    continue;
+                }
+            };
             // Feed files on disk may predate the current selection; apply it
             // again (before anything is compiled) so what's loaded never
             // depends on when they were fetched.
@@ -339,6 +350,10 @@ rule Linux_Hacktool_Socat { condition: elf.type == elf.ET_EXEC }
         e
     }
 
+    /// Strings of an XMRig build, reversed like the others so this source
+    /// file does not match the rule itself.
+    const XMRIG: [&str; 3] = ["girmx", "level-etanod", "//:pct+mutarts"];
+
     #[test]
     fn bundled_rules_catch_their_families() {
         let rules = bundled();
@@ -387,6 +402,7 @@ rule Linux_Hacktool_Socat { condition: elf.type == elf.ET_EXEC }
                 b"#!/usr/bin/perl\nuse IO::Socket::INET;\nmy @adms=(\"x\");\nmy @canais=(\"#c\");\nprint $s \"PRIVMSG #c :hi\";\n".to_vec(),
             ),
             ("Qlam.PHP.Webshell.Known", b"<?php\n$default_action = 'FilesMan';\n".to_vec()),
+            ("Qlam.PUA.Linux.Miner.XMRig", elf(3, &XMRIG.map(r))),
         ];
         for (expected, data) in &cases {
             assert_eq!(name(data).as_deref(), Some(*expected), "sample for {expected}");
@@ -397,6 +413,10 @@ rule Linux_Hacktool_Socat { condition: elf.type == elf.ET_EXEC }
             ("a torrent client", elf(2, &[r("moc.tbnoissimsnart.thd"), r("moc.tnerrottib.retuor")])),
             ("a security module", elf(1, &[r("eman_pukool_smysllak"), r("elbat_llac_sys")])),
             ("an executable, not a module", elf(2, &[r("terces_enihpromaid")])),
+            // Compiler output is not a program: an object file of a project
+            // that mentions miners (Qlam's own build tree did) is not one.
+            ("an object file quoting a miner", elf(1, &XMRIG.map(r))),
+            ("an object file quoting Sliver", elf(1, &[r("bprevils/fubotorp/revils/xofpohsib/moc.buhtig"), r("epolevnE.bprevils")])),
             ("two architectures", b"wget http://h/x86; chmod +x x86\nwget http://h/arm7\n".to_vec()),
             (
                 "provisioning a key",

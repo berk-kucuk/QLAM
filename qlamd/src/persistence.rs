@@ -143,11 +143,9 @@ fn truncate(s: &str) -> String {
 /// Config files are small; anything large is not worth parsing here (and is
 /// scanned by the engines like any other file).
 fn read_small(path: &Path) -> std::io::Result<String> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
-        return Err(std::io::Error::other("not a small regular file"));
-    }
-    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+    // Opened once, by descriptor: checking first and reading by path after
+    // let the file be swapped for a link to /dev/zero in between.
+    Ok(String::from_utf8_lossy(&crate::fsutil::read_user_file(path, 1024 * 1024)?).into_owned())
 }
 
 fn list(dir: &Path, ext: &str) -> Vec<PathBuf> {

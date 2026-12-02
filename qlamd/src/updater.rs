@@ -118,6 +118,9 @@ const FORGE_API: &str = "https://api.github.com/repos/YARAHQ/yara-forge/releases
 const FORGE_ASSET: &str = "yara-forge-rules-core.zip";
 const FORGE_FILE: &str = "yara-forge-core.yar";
 
+/// state.json and progress.json are small; the daemon (root) reads both.
+const MAX_STATE_BYTES: u64 = 1 << 20;
+
 pub const STATE_FILE: &str = "state.json";
 /// Written while an update runs, removed when it ends: what it's doing, for
 /// the app to show. Holds the updater's pid, so a crashed run's leftover
@@ -139,7 +142,7 @@ pub struct Progress {
 impl Progress {
     /// The running update's progress, if one is running.
     pub fn load() -> Option<Progress> {
-        let p: Progress = serde_json::from_slice(&std::fs::read(feeds_dir().join(PROGRESS_FILE)).ok()?).ok()?;
+        let p: Progress = serde_json::from_slice(&crate::fsutil::read_data_file(&feeds_dir().join(PROGRESS_FILE), MAX_STATE_BYTES).ok()?).ok()?;
         std::path::Path::new(&format!("/proc/{}", p.pid)).exists().then_some(p)
     }
 }
@@ -196,7 +199,7 @@ pub struct FeedState {
 
 impl FeedState {
     pub fn load() -> FeedState {
-        std::fs::read(feeds_dir().join(STATE_FILE))
+        crate::fsutil::read_data_file(&feeds_dir().join(STATE_FILE), MAX_STATE_BYTES)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()

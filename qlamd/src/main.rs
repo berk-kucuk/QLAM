@@ -15,6 +15,7 @@ mod config;
 mod daemon;
 mod dbus;
 mod engine;
+mod fhandle;
 mod fsutil;
 mod guard;
 mod logger;

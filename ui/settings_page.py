@@ -1,6 +1,8 @@
 """Settings: protection (system-wide, needs admin) and this user's preferences."""
 from __future__ import annotations
 
+import html
+
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -260,7 +262,7 @@ class SettingsPage(QWidget):
             lines.append("Last update had problems: " + "; ".join(errors))
         self.sig_text.setText("\n".join(lines))
         self.about.setText(
-            f"Qlam {st.get('version', '?')} · open source, MIT licensed<br>"
+            f"Qlam {html.escape(str(st.get('version', '?')))} · open source, MIT licensed<br>"
             "Detection data: MalwareBazaar, ThreatFox and URLhaus (abuse.ch), YARA Forge, "
             "optionally ClamAV.<br>"
             '<a href="https://github.com/berk-kucuk/QLAM">github.com/berk-kucuk/QLAM</a>')

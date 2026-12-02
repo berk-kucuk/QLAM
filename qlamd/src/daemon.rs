@@ -1,5 +1,6 @@
 //! Daemon state shared between the D-Bus service and the workers.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use crate::guard::{Guard, Notice};
 use crate::realtime::Realtime;
 use crate::scanner::Scanner;
 use crate::schedule::{Depth, Frequency};
-use crate::store::now;
+use crate::store::{now, FileFinding};
 use crate::updater::{FeedState, Progress, PROGRESS_FILE, STATE_FILE};
 
 pub struct Daemon {
@@ -135,16 +136,39 @@ impl Daemon {
 
     /// Close findings whose file no longer exists: a temporary file that was
     /// deleted, a download the user removed. Nothing is left to decide about,
-    /// and keeping them "open" would only nag. Cheap: one lstat per open
+    /// and keeping them "open" would only nag. Cheap: one open per open
     /// finding, and there are few.
+    ///
+    /// A flagged file that was only *moved* is not gone: its findings follow
+    /// it to the new path (found by file handle). Going by the path alone, a
+    /// program could make its own warning disappear with one rename, and a
+    /// rename is not rescanned (audit QL-F6).
     pub fn sweep_gone(&self) {
         let store = &self.guard.store;
+        // Persistence entries and findings recorded without an identity.
         for path in store.open_paths() {
             let gone = matches!(std::fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
             if gone {
                 store.resolve_path(&path, "gone");
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        for f in store.open_content_findings() {
+            if f.dev == 0 || !seen.insert((f.path.clone(), f.dev, f.ino)) {
+                continue;
+            }
+            match locate(&f) {
+                Located::Here(_) | Located::Unknown => {}
+                Located::Moved(_, to) => self.follow(&f, &to),
+                Located::Gone => store.resolve_file(&f.path, f.dev, f.ino, "gone"),
+            }
+        }
+    }
+
+    fn follow(&self, f: &FileFinding, to: &Path) {
+        log::info!("{}: flagged file moved to {}; its findings follow it", f.path, to.display());
+        self.guard.store.move_findings(&f.path, f.dev, f.ino, &to.to_string_lossy());
+        self.guard.notify(Notice::StatusChanged);
     }
 
     pub fn status_json(&self, uid: u32) -> String {
@@ -162,6 +186,7 @@ impl Daemon {
                 "writes_scanned": r.stats.writes_scanned.load(Ordering::Relaxed),
                 "writes_dropped": r.stats.dropped.load(Ordering::Relaxed),
                 "writes_skipped": r.stats.writes_skipped.load(Ordering::Relaxed),
+                "writes_moved": r.stats.writes_moved.load(Ordering::Relaxed),
             })
         });
         let last_scan = store.scans(user, 1).into_iter().next();
@@ -209,21 +234,23 @@ impl Daemon {
     /// at startup and after every signature reload; there are few findings.
     pub fn recheck_open_findings(&self) {
         use std::os::fd::AsFd;
-        use std::os::unix::fs::OpenOptionsExt;
         let store = &self.guard.store;
         let mut buf = Vec::new();
         let mut cleared = 0;
-        for (path, detection) in store.open_content_findings() {
-            let Ok(f) = std::fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-                .open(&path)
-            else {
-                continue; // gone or unreadable: sweep_gone handles the former
+        for finding in store.open_content_findings() {
+            // The flagged file itself, wherever it is now — never whatever
+            // took its place at the old path, or replacing a flagged file
+            // with a clean one would "clear" the finding (audit QL-F6).
+            let (f, path) = match locate(&finding) {
+                Located::Here(f) => (f, finding.path.clone()),
+                Located::Moved(f, to) => {
+                    self.follow(&finding, &to);
+                    (f, to.to_string_lossy().into_owned())
+                }
+                // Gone or unreadable: sweep_gone handles the former.
+                Located::Gone | Located::Unknown => continue,
             };
-            if !f.metadata().is_ok_and(|m| m.is_file()) {
-                continue;
-            }
+            let detection = &finding.detection;
             let verdict = self.guard.engine.scan_fd(
                 f.as_fd(),
                 Path::new(&path),
@@ -233,7 +260,8 @@ impl Daemon {
             );
             crate::fsutil::trim_buffer(&mut buf);
             if verdict.is_ok_and(|v| v.severity == crate::engine::Severity::Clean) {
-                store.resolve_detection(&path, &detection, "cleared");
+                let file = (finding.dev != 0).then_some((finding.dev, finding.ino));
+                store.resolve_detection(&path, detection, file, "cleared");
                 cleared += 1;
             }
         }
@@ -263,7 +291,12 @@ impl Daemon {
                 let progress = feeds_dir().join(PROGRESS_FILE);
                 let mut last = mtime(&path);
                 let mut last_progress = mtime(&progress);
+                let mut last_prune = std::time::Instant::now();
                 loop {
+                    if last_prune.elapsed() >= Duration::from_secs(6 * 3600) {
+                        last_prune = std::time::Instant::now();
+                        me.guard.store.prune();
+                    }
                     // Two stats every 2 s: cheap, and progress shows promptly.
                     std::thread::sleep(Duration::from_secs(2));
                     let p = mtime(&progress);
@@ -282,6 +315,58 @@ impl Daemon {
                 }
             })
             .expect("spawn feed watcher");
+    }
+}
+
+/// Where the flagged file of a finding is now.
+enum Located {
+    /// At its recorded path (opened).
+    Here(File),
+    /// Elsewhere: opened, with its current path.
+    Moved(File, PathBuf),
+    /// No longer exists (or, without a handle, can no longer be found: the
+    /// path holds some other file now).
+    Gone,
+    /// Can't tell (unreadable, odd file type): leave the finding alone.
+    Unknown,
+}
+
+fn locate(f: &FileFinding) -> Located {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let at_path = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&f.path);
+    let missing = match &at_path {
+        Ok(file) => match crate::fsutil::fstat(file.as_fd()) {
+            Ok(st) if (st.st_mode & libc::S_IFMT) != libc::S_IFREG => return Located::Unknown,
+            Ok(st) if f.dev == 0 || (st.st_dev, st.st_ino) == (f.dev, f.ino) => {
+                return Located::Here(at_path.unwrap());
+            }
+            Ok(_) => true, // another file at that path now
+            Err(_) => return Located::Unknown,
+        },
+        Err(e) => match e.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR) => true,
+            // ELOOP: a symlink now — the flagged file is not at the path.
+            Some(libc::ELOOP) => f.dev != 0,
+            _ => return Located::Unknown,
+        },
+    };
+    if !missing || f.dev == 0 {
+        return if missing { Located::Gone } else { Located::Unknown };
+    }
+    let Some(h) = crate::fhandle::Handle::decode(&f.fh) else { return Located::Gone };
+    let Some(file) = crate::fhandle::open(&h, f.dev) else { return Located::Gone };
+    let Ok(st) = crate::fsutil::fstat(file.as_fd()) else { return Located::Unknown };
+    if st.st_ino != f.ino || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Located::Gone;
+    }
+    match crate::fsutil::fd_path(file.as_fd()) {
+        Some(to) if to.is_absolute() && to != Path::new(&f.path) => Located::Moved(file, to),
+        Some(_) => Located::Here(file),
+        None => Located::Unknown,
     }
 }
 
@@ -317,4 +402,64 @@ pub fn home_owner(path: &Path) -> Option<u32> {
         _ => return None,
     };
     std::fs::metadata(home).ok().map(|m| m.uid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsFd;
+
+    fn identify(path: &Path, detection: &str) -> FileFinding {
+        let f = File::open(path).unwrap();
+        let st = crate::fsutil::fstat(f.as_fd()).unwrap();
+        FileFinding {
+            path: path.to_string_lossy().into_owned(),
+            detection: detection.into(),
+            dev: st.st_dev,
+            ino: st.st_ino,
+            fh: crate::fhandle::handle_of(f.as_fd()).map(|h| h.encode()).unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn findings_locate_the_flagged_file_not_whatever_is_at_its_path() {
+        let dir = std::env::temp_dir().join(format!("qlam-locate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("flagged");
+        std::fs::write(&p, b"bad").unwrap();
+        let f = identify(&p, "R");
+        assert!(matches!(locate(&f), Located::Here(_)), "in place");
+
+        // Moved away and a clean file put in its place: the clean file must
+        // not stand in for it (it would be "cleared" on recheck).
+        let moved = dir.join(".hidden");
+        std::fs::rename(&p, &moved).unwrap();
+        std::fs::write(&p, b"clean").unwrap();
+        let root = unsafe { libc::geteuid() } == 0;
+        match locate(&f) {
+            Located::Moved(_, to) => {
+                assert!(root);
+                assert_eq!(to, std::fs::canonicalize(&moved).unwrap());
+            }
+            // Unprivileged, the handle can't be opened: the flagged file
+            // is not found, but the replacement is still not taken for it.
+            Located::Gone => assert!(!root || f.fh.is_empty(), "root should follow the move"),
+            Located::Here(_) => panic!("the replacement was taken for the flagged file"),
+            Located::Unknown => panic!("unknown"),
+        }
+
+        // Really deleted.
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(locate(&f), Located::Gone));
+
+        // A finding with no identity (recorded before 2.2.6) is by path.
+        std::fs::write(&p, b"x").unwrap();
+        let legacy = FileFinding { dev: 0, ino: 0, fh: String::new(), ..f.clone() };
+        assert!(matches!(locate(&legacy), Located::Here(_)));
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(locate(&legacy), Located::Gone));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

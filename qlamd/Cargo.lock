@@ -1948,9 +1948,10 @@ dependencies = [
 
 [[package]]
 name = "qlamd"
-version = "2.2.4"
+version = "3.0.0"
 dependencies = [
  "arc-swap",
+ "blocking",
  "bzip2",
  "crossbeam-channel",
  "flate2",

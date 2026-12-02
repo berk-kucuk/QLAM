@@ -43,9 +43,16 @@ const NET_EVERY: u32 = 6;
 /// CPU share (of one core, over a minute) above which a miner is "mining".
 const BUSY_SHARE: f64 = 0.5;
 
-/// Ports of the usual mining pools (stratum). 4444 and 5555 are also used
-/// by other things, which is why a connection alone is only a notice.
-const POOL_PORTS: &[u16] = &[3333, 4444, 5555, 7777, 10128, 10343, 14433, 14444, 20580, 45560, 45700];
+/// Ports that, on the internet, mean a mining pool (stratum).
+const POOL_PORTS: &[u16] = &[3333, 10128, 10343, 14433, 14444, 20580, 45560, 45700];
+/// Ports pools use too, but so do game and dev servers: 7777 is the default
+/// of many games (PokeMMO, Terraria, SA-MP, Unreal servers). A game run from
+/// the home folder is connected to one and keeps a core busy, and was
+/// reported as a miner. On these ports only a program saturating several
+/// cores — what miners do by default — is worth a (low-key) notice.
+const SHARED_POOL_PORTS: &[u16] = &[4444, 5555, 7777];
+/// CPU share (cores) that counts as saturating several cores.
+const MULTICORE_SHARE: f64 = 2.0;
 
 const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "busybox", "tcsh", "csh"];
 
@@ -297,25 +304,39 @@ fn miner(pid: i32, share: f64) -> Option<Suspicion> {
     if mine.is_empty() {
         return None;
     }
-    let conns = procfs::tcp_established(pid);
-    let c = conns.iter().find(|c| mine.contains(&c.inode) && POOL_PORTS.contains(&c.port) && procfs::is_public(&c.remote))?;
-    Some(if share >= BUSY_SHARE {
-        Suspicion {
-            name: "Qlam.Behavior.CryptoMiner",
-            severity: "malicious",
-            detail: format!(
-                "uses {:.0}% of a CPU core while connected to {}:{}, a mining pool port",
-                share * 100.0,
-                c.remote,
-                c.port
-            ),
-        }
-    } else {
-        Suspicion {
-            name: "Qlam.Behavior.MiningPoolConnection",
-            severity: "suspicious",
-            detail: format!("is connected to {}:{}, a port mining pools use", c.remote, c.port),
-        }
+    let conns: Vec<(String, u16)> = procfs::tcp_established(pid)
+        .into_iter()
+        .filter(|c| mine.contains(&c.inode) && procfs::is_public(&c.remote))
+        .map(|c| (c.remote.to_string(), c.port))
+        .collect();
+    judge_mining(&conns, share)
+}
+
+/// What the internet connections `(remote, port)` of a program from a
+/// user-writable place, and its CPU share (in cores), say about mining.
+fn judge_mining(conns: &[(String, u16)], share: f64) -> Option<Suspicion> {
+    if let Some((remote, port)) = conns.iter().find(|(_, p)| POOL_PORTS.contains(p)) {
+        return Some(if share >= BUSY_SHARE {
+            Suspicion {
+                name: "Qlam.Behavior.CryptoMiner",
+                severity: "malicious",
+                detail: format!("uses {:.0}% of a CPU core while connected to {remote}:{port}, a mining pool port",
+                                share * 100.0),
+            }
+        } else {
+            Suspicion {
+                name: "Qlam.Behavior.MiningPoolConnection",
+                severity: "suspicious",
+                detail: format!("is connected to {remote}:{port}, a port mining pools use"),
+            }
+        });
+    }
+    let (remote, port) = conns.iter().find(|(_, p)| SHARED_POOL_PORTS.contains(p))?;
+    (share >= MULTICORE_SHARE).then(|| Suspicion {
+        name: "Qlam.Behavior.MiningPoolConnection",
+        severity: "suspicious",
+        detail: format!("keeps {share:.1} CPU cores busy while connected to {remote}:{port}, a port mining pools \
+                         also use (as do some games and servers)"),
     })
 }
 
@@ -326,6 +347,23 @@ mod tests {
 
     fn scope() -> Scope {
         Scope::new(&Config::default())
+    }
+
+    #[test]
+    fn mining_needs_a_pool_port_or_several_busy_cores() {
+        let c = |port: u16| vec![("203.0.113.5".to_string(), port)];
+        assert_eq!(judge_mining(&c(3333), 0.9).unwrap().name, "Qlam.Behavior.CryptoMiner");
+        assert_eq!(judge_mining(&c(14444), 0.1).unwrap().name, "Qlam.Behavior.MiningPoolConnection");
+        // A game on 7777 keeping one core busy (PokeMMO, 2026-12-02).
+        assert_eq!(judge_mining(&c(7777), 1.0), None);
+        assert_eq!(judge_mining(&c(7777), 0.0), None);
+        // Saturating several cores on a shared port: a notice, not a verdict.
+        let s = judge_mining(&c(7777), 3.5).unwrap();
+        assert_eq!((s.name, s.severity), ("Qlam.Behavior.MiningPoolConnection", "suspicious"));
+        assert_eq!(judge_mining(&c(443), 8.0), None);
+        // A pool port wins over a shared one.
+        let both = vec![("198.51.100.1".to_string(), 7777), ("203.0.113.5".to_string(), 3333)];
+        assert_eq!(judge_mining(&both, 0.9).unwrap().name, "Qlam.Behavior.CryptoMiner");
     }
 
     #[test]

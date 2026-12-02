@@ -1,6 +1,8 @@
 """Quarantine: files Qlam moved aside. Stored encoded, so they can't run."""
 from __future__ import annotations
 
+import html
+
 import os
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -67,7 +69,8 @@ class QuarantinePage(QWidget):
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 if c == 0:
-                    it.setToolTip(q.get("original_path", ""))
+                    # Tooltips render HTML too; the path is the attacker's.
+                    it.setToolTip(html.escape(q.get("original_path", ""), quote=False))
                 self.table.setItem(r, c, it)
         has = bool(self._items)
         self.table.setVisible(has)
